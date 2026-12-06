@@ -1,0 +1,12 @@
+[Unit]
+Description=ASUS BQ24725A Battery Charge Limiter (via ACPI EC SMBus)
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/asus-bq24725a-battery-limit --daemon --start 55 --stop 75 --interval 15
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

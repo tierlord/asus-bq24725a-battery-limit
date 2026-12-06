@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""
+Battery Charge Limiter for legacy ASUS laptops equipped with a
+Texas Instruments BQ24725A SMBus charger IC (e.g. ASUS Zenbook UX32VD).
+
+Uses the ACPI EC SMBus methods (EC0.SMBR / EC0.SMBW) via acpi_call to control
+Register 0x12 (ChargeOption) on the TI BQ24725A at 7-bit SMBus address 0x09:
+  - Bit 0 (CHRG_INHIBIT): 1 = stop charging while AC adapter powers the system
+  - Bit 6 (LEARN):        1 = disconnect ACFET/RBFET to discharge battery
+
+Safety: Refuses to write unless ManufacturerID (0xFE) == 0x0040 (TI) and
+DeviceID (0xFF) == 0x000B (BQ24725A).
+"""
+
+import argparse
+import fcntl
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ACPI_CALL = Path("/proc/acpi/call")
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+ACPI_LOCK = Path("/run/asus-bq24725a-battery-limit.acpi.lock")
+DISCHARGE_LOCK = Path("/run/asus-bq24725a-battery-limit.discharging")
+
+# SMBus constants matching ASUS DSDT EC0.SMBR / EC0.SMBW
+PROT_WRWD = 0x08
+PROT_RDWD = 0x09
+ADDR_CHARGER = 0x09  # CADR in ASUS DSDT (7-bit SMBus address)
+ADDR_BATTERY = 0x0B  # BADR in ASUS DSDT (7-bit SMBus address)
+
+# TI BQ24725A SMBus registers (SLUSAB6)
+REG_CHARGE_OPTION = 0x12
+REG_CHARGE_CURRENT = 0x14
+REG_MAX_CHARGE_VOLTAGE = 0x15
+REG_INPUT_CURRENT = 0x3F
+REG_MANUFACTURER_ID = 0xFE
+REG_DEVICE_ID = 0xFF
+
+EXPECTED_MFR_ID = 0x0040   # Texas Instruments
+EXPECTED_DEV_ID = 0x000B   # BQ24725A
+
+BIT_CHRG_INHIBIT = 0x0001  # Bit 0: 1 = inhibit charging (AC powers system)
+BIT_LEARN = 0x0040         # Bit 6: 1 = enable LEARN mode (discharge on AC)
+
+log = logging.getLogger("asus-bq24725a-battery-limit")
+_running = True
+
+
+def _handle_signal(signum, _frame):
+    global _running
+    log.info("Received signal %s, shutting down cleanly...", signum)
+    _running = False
+
+
+def read_sysfs_str(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def read_sysfs_int(path: Path, default: int = -1) -> int:
+    try:
+        return int(read_sysfs_str(path))
+    except ValueError:
+        return default
+
+
+def detect_power_supply(kind: str, override: str | None) -> Path:
+    if override:
+        return POWER_SUPPLY_DIR / override
+    candidates = []
+    if POWER_SUPPLY_DIR.exists():
+        for entry in sorted(POWER_SUPPLY_DIR.iterdir()):
+            ps_type = read_sysfs_str(entry / "type")
+            if kind == "battery" and ps_type == "Battery":
+                candidates.append(entry)
+            elif kind == "ac" and ps_type == "Mains":
+                candidates.append(entry)
+    if candidates:
+        return candidates[0]
+    return POWER_SUPPLY_DIR / ("BAT0" if kind == "battery" else "AC0")
+
+
+def ensure_acpi_call() -> None:
+    if ACPI_CALL.exists():
+        return
+    subprocess.run(["modprobe", "acpi_call"], check=False)
+    for _ in range(10):
+        if ACPI_CALL.exists():
+            return
+        time.sleep(0.2)
+    raise RuntimeError(
+        "/proc/acpi/call not found. Please install acpi-call-dkms and load acpi_call."
+    )
+
+
+def _acpi_eval(expr: str) -> str:
+    ACPI_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(ACPI_LOCK, "w") as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        try:
+            with open(ACPI_CALL, "w") as f:
+                f.write(expr)
+            with open(ACPI_CALL, "rb") as f:
+                raw = f.read()
+            return raw.replace(b"\x00", b"").decode("ascii", errors="replace").strip()
+        finally:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+
+
+class BQ24725A:
+    def __init__(self, ec_path: str = r"\_SB.PCI0.LPCB.EC0"):
+        self.ec_path = ec_path.rstrip(".")
+
+    def read_word(self, reg: int, addr: int = ADDR_CHARGER, retries: int = 3) -> int:
+        expr = f"{self.ec_path}.SMBR 0x{PROT_RDWD:02X} 0x{addr:02X} 0x{reg:02X}"
+        last_out = ""
+        for attempt in range(retries):
+            out = _acpi_eval(expr)
+            last_out = out
+            m = re.match(
+                r"^\[0x([0-9a-fA-F]+),\s*0x([0-9a-fA-F]+),\s*0x([0-9a-fA-F]+)\]$",
+                out,
+            )
+            if m:
+                status = int(m.group(1), 16)
+                length = int(m.group(2), 16)
+                value = int(m.group(3), 16)
+                if status == 0 and length == 2:
+                    return value
+            time.sleep(0.2 * (attempt + 1))
+        raise RuntimeError(
+            f"SMBR failed for {self.ec_path} addr=0x{addr:02X} reg=0x{reg:02X}: {last_out!r}"
+        )
+
+    def write_word(
+        self, reg: int, val: int, addr: int = ADDR_CHARGER, retries: int = 3
+    ) -> None:
+        expr = (
+            f"{self.ec_path}.SMBW 0x{PROT_WRWD:02X} 0x{addr:02X} "
+            f"0x{reg:02X} 0x02 0x{val:04X}"
+        )
+        last_out = ""
+        for attempt in range(retries):
+            out = _acpi_eval(expr)
+            last_out = out
+            m = re.match(r"^\[0x([0-9a-fA-F]+)\]$", out)
+            if m and int(m.group(1), 16) == 0:
+                return
+            time.sleep(0.2 * (attempt + 1))
+        raise RuntimeError(
+            f"SMBW failed for {self.ec_path} addr=0x{addr:02X} "
+            f"reg=0x{reg:02X} val=0x{val:04X}: {last_out!r}"
+        )
+
+    def verify(self) -> tuple[int, int]:
+        mfr = self.read_word(REG_MANUFACTURER_ID)
+        dev = self.read_word(REG_DEVICE_ID)
+        if mfr != EXPECTED_MFR_ID or dev != EXPECTED_DEV_ID:
+            raise RuntimeError(
+                f"Unsupported charger IC: ManufacturerID=0x{mfr:04X} "
+                f"(expected 0x{EXPECTED_MFR_ID:04X}), DeviceID=0x{dev:04X} "
+                f"(expected 0x{EXPECTED_DEV_ID:04X}). Aborting without writing."
+            )
+        return mfr, dev
+
+    def set_charge_bits(self, inhibit: bool, learn: bool = False) -> tuple[int, int]:
+        cur = self.read_word(REG_CHARGE_OPTION)
+        if cur in (0x0000, 0xFFFF):
+            raise RuntimeError(f"Implausible ChargeOption value: 0x{cur:04X}")
+        new = cur
+        if inhibit:
+            new |= BIT_CHRG_INHIBIT
+        else:
+            new &= ~BIT_CHRG_INHIBIT
+        if learn:
+            new |= BIT_LEARN
+        else:
+            new &= ~BIT_LEARN
+        if new != cur:
+            self.write_word(REG_CHARGE_OPTION, new)
+        return cur, new
+
+
+def discharge_lock_active() -> bool:
+    if not DISCHARGE_LOCK.exists():
+        return False
+    try:
+        pid = int(DISCHARGE_LOCK.read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, ProcessLookupError, OSError):
+        try:
+            DISCHARGE_LOCK.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def cmd_probe(charger: BQ24725A) -> int:
+    """100% read-only compatibility check."""
+    ensure_acpi_call()
+    print(f"Probing {charger.ec_path}.SMBR (read-only)...")
+    try:
+        rsoc = charger.read_word(0x0D, addr=ADDR_BATTERY)
+        print(f"  Smart Battery (0x0B) RSOC: {rsoc}% [OK]")
+    except Exception as exc:
+        print(f"  Smart Battery (0x0B) probe failed: {exc}")
+
+    try:
+        mfr = charger.read_word(REG_MANUFACTURER_ID)
+        dev = charger.read_word(REG_DEVICE_ID)
+        print(f"  Charger (0x09) ManufacturerID (0xFE): 0x{mfr:04X}")
+        print(f"  Charger (0x09) DeviceID       (0xFF): 0x{dev:04X}")
+        if mfr == EXPECTED_MFR_ID and dev == EXPECTED_DEV_ID:
+            r12 = charger.read_word(REG_CHARGE_OPTION)
+            r14 = charger.read_word(REG_CHARGE_CURRENT)
+            r15 = charger.read_word(REG_MAX_CHARGE_VOLTAGE)
+            r3f = charger.read_word(REG_INPUT_CURRENT)
+            print(f"  ChargeOption     (0x12): 0x{r12:04X}")
+            print(f"  ChargeCurrent    (0x14): 0x{r14:04X} ({r14} mA)")
+            print(f"  MaxChargeVoltage (0x15): 0x{r15:04X} ({r15} mV)")
+            print(f"  InputCurrent     (0x3F): 0x{r3f:04X} ({r3f} mA)")
+            print("\nResult: COMPATIBLE (TI BQ24725A detected via EC SMBus)")
+            return 0
+        print("\nResult: NOT COMPATIBLE (different charger IC detected)")
+        return 1
+    except Exception as exc:
+        print(f"  Charger (0x09) probe failed: {exc}")
+        print("\nResult: NOT COMPATIBLE (try checking your DSDT for EC0 path / SMBR)")
+        return 1
+
+
+def cmd_status(charger: BQ24725A, bat_dir: Path, ac_dir: Path) -> int:
+    ensure_acpi_call()
+    charger.verify()
+    r12 = charger.read_word(REG_CHARGE_OPTION)
+    r14 = charger.read_word(REG_CHARGE_CURRENT)
+    r15 = charger.read_word(REG_MAX_CHARGE_VOLTAGE)
+    r3f = charger.read_word(REG_INPUT_CURRENT)
+
+    cap = read_sysfs_int(bat_dir / "capacity")
+    volt_uv = read_sysfs_int(bat_dir / "voltage_now")
+    pwr_uw = read_sysfs_int(bat_dir / "power_now")
+    status = read_sysfs_str(bat_dir / "status")
+    ac = read_sysfs_int(ac_dir / "online")
+
+    inhibit = bool(r12 & BIT_CHRG_INHIBIT)
+    learn = bool(r12 & BIT_LEARN)
+    wdt = (r12 >> 13) & 0x3
+
+    print(f"Battery ({bat_dir.name}):    {cap}% ({status})")
+    print(f"Voltage:          {volt_uv / 1e6:.3f} V")
+    print(f"Power:            {pwr_uw / 1e6:.2f} W")
+    print(f"AC ({ac_dir.name}):          {'online' if ac == 1 else 'offline'}")
+    print(f"BQ24725A 0x12:    0x{r12:04X} (CHRG_INHIBIT={int(inhibit)}, LEARN={int(learn)}, WDT={wdt})")
+    print(f"BQ24725A 0x14:    0x{r14:04X} ({r14} mA ChargeCurrent)")
+    print(f"BQ24725A 0x15:    0x{r15:04X} ({r15} mV MaxChargeVoltage)")
+    print(f"BQ24725A 0x3F:    0x{r3f:04X} ({r3f} mA InputCurrent)")
+    return 0
+
+
+def cmd_discharge(
+    charger: BQ24725A, bat_dir: Path, ac_dir: Path, target: int, min_voltage_mv: int
+) -> int:
+    if target < 40 or target > 95:
+        log.error("Target charge must be between 40%% and 95%% (got %d%%).", target)
+        return 2
+
+    min_volt_uv = min_voltage_mv * 1000
+    ensure_acpi_call()
+    charger.verify()
+
+    cap = read_sysfs_int(bat_dir / "capacity")
+    if cap <= target:
+        log.info(
+            "Battery is already at %d%% (<= target %d%%). Ensuring CHRG_INHIBIT=1.",
+            cap,
+            target,
+        )
+        charger.set_charge_bits(inhibit=True, learn=False)
+        return 0
+
+    DISCHARGE_LOCK.write_text(str(os.getpid()))
+    log.info(
+        "Starting controlled discharge from %d%% to %d%% "
+        "(min voltage cutoff: %.2f V, press Ctrl+C to stop anytime)...",
+        cap,
+        target,
+        min_volt_uv / 1e6,
+    )
+
+    reassert_without_load = 0
+    try:
+        charger.set_charge_bits(inhibit=True, learn=True)
+        while _running:
+            time.sleep(5)
+            cap = read_sysfs_int(bat_dir / "capacity")
+            volt_uv = read_sysfs_int(bat_dir / "voltage_now")
+            pwr_uw = read_sysfs_int(bat_dir / "power_now")
+            r12 = charger.read_word(REG_CHARGE_OPTION)
+
+            log.info(
+                "Cap=%d%%  Volt=%.3fV  Power=%.2fW  Reg12=0x%04X",
+                cap,
+                volt_uv / 1e6,
+                pwr_uw / 1e6,
+                r12,
+            )
+
+            if cap <= target:
+                log.info("Target %d%% reached!", target)
+                break
+
+            if volt_uv > 0 and volt_uv < min_volt_uv:
+                log.warning(
+                    "Safety stop: battery voltage %.3f V fell below %.2f V!",
+                    volt_uv / 1e6,
+                    min_volt_uv / 1e6,
+                )
+                break
+
+            if pwr_uw > 1_000_000 and (r12 & BIT_LEARN):
+                reassert_without_load = 0
+            elif not (r12 & BIT_LEARN):
+                reassert_without_load += 1
+                if reassert_without_load > 8:
+                    log.warning(
+                        "EC repeatedly cleared LEARN without discharge load -> aborting."
+                    )
+                    break
+                log.info(
+                    "EC changed Reg12 to 0x%04X -> re-asserting LEARN (%d/8)...",
+                    r12,
+                    reassert_without_load,
+                )
+                charger.set_charge_bits(inhibit=True, learn=True)
+    finally:
+        try:
+            old, new = charger.set_charge_bits(inhibit=True, learn=False)
+            log.info(
+                "Restored AC power & charge inhibit: Reg12 0x%04X -> 0x%04X",
+                old,
+                new,
+            )
+        except Exception as exc:
+            log.error("Failed to clear LEARN bit: %s", exc)
+        try:
+            DISCHARGE_LOCK.unlink()
+        except OSError:
+            pass
+
+    time.sleep(2)
+    return cmd_status(charger, bat_dir, ac_dir)
+
+
+def cmd_daemon(
+    charger: BQ24725A, bat_dir: Path, ac_dir: Path, start_pct: int, stop_pct: int, interval: int
+) -> int:
+    if not (20 <= start_pct < stop_pct <= 95):
+        log.error("Invalid thresholds: start=%d stop=%d", start_pct, stop_pct)
+        return 2
+
+    ensure_acpi_call()
+    charger.verify()
+
+    cap = read_sysfs_int(bat_dir / "capacity")
+    # If booting inside the hysteresis window (start_pct < cap < stop_pct),
+    # default to inhibited so reboots don't trigger unnecessary top-up cycles.
+    inhibit_active = cap > start_pct
+    log.info(
+        "Started: thresholds %d%%-%d%% (poll %ds). Current %d%% -> %s",
+        start_pct,
+        stop_pct,
+        interval,
+        cap,
+        "INHIBITED" if inhibit_active else "CHARGING ALLOWED",
+    )
+
+    while _running:
+        try:
+            if discharge_lock_active():
+                time.sleep(interval)
+                continue
+
+            ac = read_sysfs_int(ac_dir / "online")
+            cap = read_sysfs_int(bat_dir / "capacity")
+
+            if ac == 1 and cap >= 0:
+                if cap >= stop_pct and not inhibit_active:
+                    inhibit_active = True
+                    log.info(
+                        "Upper threshold reached (%d%% >= %d%%) -> inhibiting charge.",
+                        cap,
+                        stop_pct,
+                    )
+                elif cap <= start_pct and inhibit_active:
+                    inhibit_active = False
+                    log.info(
+                        "Lower threshold reached (%d%% <= %d%%) -> allowing charge.",
+                        cap,
+                        start_pct,
+                    )
+
+                old, new = charger.set_charge_bits(inhibit=inhibit_active, learn=False)
+                if new != old:
+                    log.info(
+                        "BQ24725A Reg12 updated (Cap=%d%%, mode=%s): 0x%04X -> 0x%04X",
+                        cap,
+                        "INHIBIT" if inhibit_active else "CHARGE",
+                        old,
+                        new,
+                    )
+        except Exception as exc:
+            log.warning("Monitor loop error: %s", exc)
+
+        for _ in range(interval):
+            if not _running:
+                break
+            time.sleep(1)
+
+    log.info("Daemon exited cleanly.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Battery charge limiter for legacy ASUS laptops with TI BQ24725A"
+    )
+    parser.add_argument(
+        "--ec-path",
+        default=r"\_SB.PCI0.LPCB.EC0",
+        help=r"ACPI path to EC device (default: \_SB.PCI0.LPCB.EC0)",
+    )
+    parser.add_argument("--bat", help="Battery sysfs name (default: auto-detect, e.g. BAT0)")
+    parser.add_argument("--ac", help="AC adapter sysfs name (default: auto-detect, e.g. AC0)")
+    parser.add_argument("--start", type=int, default=55, help="Start charging at <= N%% (default: 55)")
+    parser.add_argument("--stop", type=int, default=75, help="Stop charging at >= N%% (default: 75)")
+    parser.add_argument("--interval", type=int, default=15, help="Poll interval in seconds (default: 15)")
+
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true", help="Read-only hardware compatibility check")
+    mode.add_argument("--status", action="store_true", help="Show battery and BQ24725A register status")
+    mode.add_argument("--daemon", action="store_true", help="Run continuously (for systemd)")
+    mode.add_argument("--inhibit", action="store_true", help="One-shot: set CHRG_INHIBIT=1 (stop charging)")
+    mode.add_argument("--allow", action="store_true", help="One-shot: set CHRG_INHIBIT=0 (allow charging)")
+    mode.add_argument(
+        "--discharge-to",
+        type=int,
+        metavar="PCT",
+        help="Controlled discharge to PCT%% using BQ24725A LEARN mode (without unplugging AC)",
+    )
+    parser.add_argument(
+        "--min-voltage-mv",
+        type=int,
+        default=7200,
+        help="Safety cutoff voltage during --discharge-to in mV (default: 7200 for 2S packs)",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    if os.geteuid() != 0:
+        log.error("Must be run as root (use sudo).")
+        return 1
+
+    charger = BQ24725A(ec_path=args.ec_path)
+    bat_dir = detect_power_supply("battery", args.bat)
+    ac_dir = detect_power_supply("ac", args.ac)
+
+    if args.probe:
+        return cmd_probe(charger)
+    if args.status:
+        return cmd_status(charger, bat_dir, ac_dir)
+    if args.inhibit:
+        ensure_acpi_call()
+        charger.verify()
+        old, new = charger.set_charge_bits(inhibit=True, learn=False)
+        log.info("CHRG_INHIBIT=1 applied: Reg12 0x%04X -> 0x%04X", old, new)
+        return cmd_status(charger, bat_dir, ac_dir)
+    if args.allow:
+        ensure_acpi_call()
+        charger.verify()
+        old, new = charger.set_charge_bits(inhibit=False, learn=False)
+        log.info("CHRG_INHIBIT=0 applied: Reg12 0x%04X -> 0x%04X", old, new)
+        return cmd_status(charger, bat_dir, ac_dir)
+    if args.discharge_to is not None:
+        return cmd_discharge(charger, bat_dir, ac_dir, args.discharge_to, args.min_voltage_mv)
+    if args.daemon:
+        return cmd_daemon(charger, bat_dir, ac_dir, args.start, args.stop, args.interval)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
